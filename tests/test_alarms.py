@@ -304,6 +304,40 @@ def test_the_nearer_occurrence_wins_across_the_date_line(tmp_path, zone):
     assert (t.isoweekday(), t.hour) == (5, 7)           # Friday's, not Saturday's
 
 
+def test_a_change_seen_on_the_new_time_rings_it(tmp_path, zone):
+    zone('Asia/Hong_Kong')
+    clock = Clock(2026, 11, 3, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='07:30', repeat={'type': 'daily'})
+    zone('Asia/Tokyo')
+    clock.t = ts(2026, 11, 4, 7, 30) + alarms.LATE      # 7:30 in Tokyo came a minute ago: an hour before Hong Kong's
+    assert a.follow_timezone(clock()) is True
+    assert [i['id'] for i in a.take_due(clock())[0]] == [rep['id']]
+
+
+def test_one_set_just_after_its_time_is_not_rung_by_a_restart(tmp_path, zone):
+    zone('Asia/Tokyo')
+    clock = Clock(2026, 11, 4, 7, 30)
+    clock.t += 20
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='07:30', repeat={'type': 'daily'})   # tomorrow's
+    clock.t += 5
+    b = alarms.Alarms(tmp_path, clock)
+    assert b.follow_timezone(clock()) is False and b.get(rep['id'])['at'] == rep['at']
+
+
+def test_a_change_seen_in_the_first_repeated_hour_takes_the_second(tmp_path, zone):
+    zone('America/Denver')
+    clock = Clock(2027, 11, 6, 12, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='01:30', repeat={'type': 'daily'})
+    zone('America/New_York')
+    clock.t = datetime.datetime(2027, 11, 7, 5, 30, 30, tzinfo=datetime.timezone.utc).timestamp()   # the first 1:30:30
+    assert a.follow_timezone(clock()) is True
+    assert a.get(rep['id'])['at'] == datetime.datetime(2027, 11, 7, 6, 30, tzinfo=datetime.timezone.utc).timestamp()
+    assert a.take_due(clock())[0] == []
+
+
 def test_a_failed_save_is_tried_again(tmp_path, zone, monkeypatch):
     zone('Asia/Tokyo')
     clock = Clock(2026, 11, 3, 22, 0)

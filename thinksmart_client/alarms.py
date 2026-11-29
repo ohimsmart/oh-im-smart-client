@@ -216,17 +216,19 @@ def describe_in(at, now):
 
 
 def _times(item, now, count=3):
-    """The entry's next `count` moments after now in the zone in use, nearest first: each of its wall
+    """The entry's next `count` moments from now in the zone in use (or under LATE ago), nearest first: each of its wall
     times as it really happens; in the hour a summer-time end repeats, the second one unless it rang in
     the first; one summer time skips falls an hour later, as next_time's .timestamp() puts it."""
     wall, found = datetime.datetime.fromtimestamp(now) - datetime.timedelta(hours=3), []
+    done = max(item.get('created') or 0, item.get('rang') or 0)   # a time before this isn't one still to ring
     while len(found) < count:   # (from 3 hours back: the second of a repeated hour is behind now's wall time)
         wall = next_time(item['repeat'], item['time'], wall)
         real = [t for t in sorted({wall.timestamp(), wall.replace(fold=1).timestamp()})
                 if datetime.datetime.fromtimestamp(t) == wall] or [wall.timestamp()]
         if real[0] <= now and (item.get('rang') or 0) >= real[0]:
             continue   # this day's rang already
-        found += [t for t in real if t > now][:1]
+        found += ([t for t in real if t > now][:1]   # (the second of a repeated hour while it's ahead)
+                  or [t for t in real if now - LATE <= t > done][-1:])   # just now: take_due rings it
     return found[:count]
 
 
@@ -348,17 +350,17 @@ class Alarms:
         entry still ahead whose time is no longer its nearest one moves to it. A moment once planned stays otherwise: one-off
         entries ("in 20 minutes", or a time already said aloud), and one already due, which rings or is
         noted missed as planned. Call it with a clock that is right, before take_due. True when any moved."""
+        signal = _zone_signal()   # before tzset: a zone written in between shows up next tick
         time.tzset()
-        signal = _zone_signal()
         if signal == self._zone_seen and not self._unsaved:
             return False   # nothing changed: what next_time planned stands (summer-time days included)
         self._zone_seen = signal
         moved = self._unsaved
         for item in self.items:
             at = item.get('at')
-            if not item.get('repeat') or at is None or at <= now:
-                continue
             try:
+                if not item.get('repeat') or at is None or at <= now:
+                    continue
                 times = _times(item, now)
             except (KeyError, TypeError, ValueError) as e:   # a broken entry stays as it was
                 log.warning('alarm %s: no next time in this zone (%s)', item.get('id'), e)
