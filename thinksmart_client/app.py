@@ -1282,6 +1282,11 @@ class Client:
             self.publish_alarms()
         if not synced:
             return
+        try:   # (by a clock that is right, before anything rings)
+            if self.alarms.follow_timezone(now):
+                self.publish_alarms()
+        except OSError as e:   # can't save: the times are right in memory, and found again after a restart
+            log.warning('time zone change not saved: %s', e)
         if self.ring and self.ring['closing']:
             return   # the ring is ending: what is due now rings on its own once it has
         before = len(self.alarms.missed)

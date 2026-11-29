@@ -215,6 +215,34 @@ def describe_in(at, now):
     return ''.join(parts) + '后'
 
 
+def _times(item, now, count=3):
+    """The entry's next `count` moments after now in the zone in use, nearest first: each of its wall
+    times as it really happens; in the hour a summer-time end repeats, the second one unless it rang in
+    the first; one summer time skips falls an hour later, as next_time's .timestamp() puts it."""
+    wall, found = datetime.datetime.fromtimestamp(now) - datetime.timedelta(hours=3), []
+    while len(found) < count:   # (from 3 hours back: the second of a repeated hour is behind now's wall time)
+        wall = next_time(item['repeat'], item['time'], wall)
+        real = [t for t in sorted({wall.timestamp(), wall.replace(fold=1).timestamp()})
+                if datetime.datetime.fromtimestamp(t) == wall] or [wall.timestamp()]
+        if real[0] <= now and (item.get('rang') or 0) >= real[0]:
+            continue   # this day's rang already
+        found += [t for t in real if t > now][:1]
+    return found[:count]
+
+
+def _zone_signal():
+    """What changes when the zone does: the zone file /etc/localtime leads to and when it, or the link,
+    was written (a tzdata update rewrites a zone in place), TZ, and what tzset() made of it all."""
+    stamps = []
+    for path in ('/etc/localtime', os.path.realpath('/etc/localtime')):
+        try:
+            stamps.append(os.lstat(path).st_mtime_ns)
+        except OSError:
+            stamps.append(None)
+    return (os.path.realpath('/etc/localtime'), stamps, os.environ.get('TZ'),
+            time.tzname, time.timezone, time.altzone, time.daylight)
+
+
 def due(item):
     times = [t for t in (item.get('at'), item.get('snooze')) if t is not None]
     return min(times) if times else None
@@ -227,6 +255,8 @@ class Alarms:
         self.dir = pathlib.Path(directory or DIR)
         self.path = self.dir / 'alarms.json'
         self.clock = clock
+        self._unsaved = False   # follow_timezone() moved entries it couldn't save yet
+        self._zone_seen = None  # what follow_timezone() last saw of the zone (None: not yet: look once)
         self.items = []
         self.missed = []
         self.next_id = 1
@@ -310,6 +340,37 @@ class Alarms:
         item['clip'] = bool(wav)
         self.save()
         return True
+
+    def follow_timezone(self, now):
+        """Keep repeating entries on their wall time in the zone this process uses now. A running process
+        keeps the zone it started with until tzset(); the gateway's admin page and timedatectl change it.
+        When the zone looks changed (and once at start: it may have changed while the client was off), an
+        entry still ahead whose time is no longer its nearest one moves to it. A moment once planned stays otherwise: one-off
+        entries ("in 20 minutes", or a time already said aloud), and one already due, which rings or is
+        noted missed as planned. Call it with a clock that is right, before take_due. True when any moved."""
+        time.tzset()
+        signal = _zone_signal()
+        if signal == self._zone_seen and not self._unsaved:
+            return False   # nothing changed: what next_time planned stands (summer-time days included)
+        self._zone_seen = signal
+        moved = self._unsaved
+        for item in self.items:
+            at = item.get('at')
+            if not item.get('repeat') or at is None or at <= now:
+                continue
+            try:
+                times = _times(item, now)
+            except (KeyError, TypeError, ValueError) as e:   # a broken entry stays as it was
+                log.warning('alarm %s: no next time in this zone (%s)', item.get('id'), e)
+                continue
+            if times[0] != at:
+                item['at'], moved = times[0], True
+        if moved:
+            self._unsaved = True   # until it is on disk: tried again next tick
+            self.save()
+            self._unsaved = False
+            log.info('time zone %s: repeating entries on their time in it', time.tzname[0])
+        return moved
 
     def take_due(self, now, ringing=(), msgs=None):
         """What to ring now (besides what is `ringing` already): (entries, notes); notes are the

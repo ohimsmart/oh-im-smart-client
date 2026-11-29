@@ -140,6 +140,185 @@ def test_store_survives_a_restart(tmp_path):
     assert b.create('timer', minutes=3)['id'] == rep['id'] + 1   # ids keep counting
 
 
+def _tz(monkeypatch, zone):
+    import time
+    monkeypatch.setenv('TZ', zone)
+    time.tzset()
+
+
+@pytest.fixture
+def zone(monkeypatch):
+    import time
+    yield lambda z: _tz(monkeypatch, z)
+    monkeypatch.undo()   # the TZ from before the test, then libc told about it
+    time.tzset()
+
+
+def test_a_time_zone_change_moves_repeating_entries_only(tmp_path, zone):
+    zone('Asia/Hong_Kong')
+    clock = Clock(2026, 11, 3, 22, 0)                   # 22:00 in Hong Kong
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', '上班', time='07:30', repeat={'type': 'daily'})
+    one = a.create('timer', minutes=20)
+    one_at = one['at']
+    assert a.follow_timezone(clock()) is False          # on its time: nothing to do
+    assert a.follow_timezone(clock()) is False
+    zone('Asia/Tokyo')                                  # timedatectl, seen at the next tick
+    assert a.follow_timezone(clock()) is True
+    assert at(a.get(rep['id'])['at']) == datetime.datetime(2026, 11, 4, 7, 30)   # 7:30 in Tokyo now
+    assert a.get(one['id'])['at'] == one_at             # "in 20 minutes" keeps its moment
+    assert alarms.Alarms(tmp_path, clock).get(rep['id'])['at'] == a.get(rep['id'])['at']   # saved
+    assert a.follow_timezone(clock()) is False
+    zone('Asia/Hong_Kong')                              # changed while the client was off
+    b = alarms.Alarms(tmp_path, clock)
+    assert b.follow_timezone(clock()) is True
+    assert at(b.get(rep['id'])['at']) == datetime.datetime(2026, 11, 4, 7, 30)
+
+
+def test_rules_that_differ_only_in_summer_time_move_it(tmp_path, zone):
+    zone('EST5EDT,M3.2.0/2,M11.1.0')
+    clock = Clock(2027, 3, 13, 22, 0)                   # the evening before the spring change
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='04:30', repeat={'type': 'daily'})
+    zone('EST5EDT,M3.2.0/5,M11.1.0')                    # the change at 5:00, not 2:00
+    assert a.follow_timezone(clock()) is True
+    assert at(a.get(rep['id'])['at']) == datetime.datetime(2027, 3, 14, 4, 30)
+
+
+def test_a_time_already_due_keeps_its_moment(tmp_path, zone):
+    zone('Asia/Tokyo')
+    clock = Clock(2026, 11, 3, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', '上班', time='07:30', repeat={'type': 'daily'})
+    planned = a.get(rep['id'])['at']
+    clock.t = planned + 60                              # a minute after it was due...
+    zone('Asia/Hong_Kong')                              # ...the zone changes
+    assert a.follow_timezone(clock()) is False
+    assert a.get(rep['id'])['at'] == planned            # rings as planned
+    assert [i['id'] for i in a.take_due(clock())[0]] == [rep['id']]
+
+
+def test_a_broken_entry_does_not_stop_the_others(tmp_path, zone):
+    zone('Asia/Tokyo')
+    clock = Clock(2026, 11, 3, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    bad = a.create('alarm', time='08:00', repeat={'type': 'daily'})   # first: the others come after it
+    good = a.create('alarm', time='07:30', repeat={'type': 'daily'})
+    bad['time'] = None
+    bad_at = bad['at']
+    zone('Asia/Hong_Kong')
+    assert a.follow_timezone(clock()) is True
+    assert at(good['at']).hour == 7 and bad['at'] == bad_at
+
+
+def test_a_time_summer_time_skips_is_left_alone(tmp_path, zone):
+    zone('America/New_York')
+    clock = Clock(2027, 3, 12, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='02:30', repeat={'type': 'daily'})   # 2:30 doesn't exist on 3/14
+    a.get(rep['id'])['at'] = alarms.next_time(rep['repeat'], '02:30', datetime.datetime(2027, 3, 13, 12, 0)).timestamp()
+    gap = a.get(rep['id'])['at']
+    for t in (ts(2027, 3, 13, 22, 0), ts(2027, 3, 14, 1, 59), ts(2027, 3, 14, 3, 0)):   # before, and in it
+        clock.t = t
+        assert a.follow_timezone(clock()) is False and a.get(rep['id'])['at'] == gap
+
+
+def test_a_restart_on_the_day_summer_time_skips_keeps_it(tmp_path, zone):
+    zone('America/New_York')
+    clock = Clock(2027, 3, 13, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='02:30', repeat={'type': 'daily'})
+    gap = a.get(rep['id'])['at']                        # 2:30 on 3/14 is 3:30
+    clock.t = ts(2027, 3, 14, 3, 0)
+    b = alarms.Alarms(tmp_path, clock)                  # restarted at 3:00: still ahead
+    assert b.follow_timezone(clock()) is False and b.get(rep['id'])['at'] == gap
+
+
+def test_a_change_into_the_repeated_hour_takes_the_second_one(tmp_path, zone):
+    zone('America/Denver')
+    clock = Clock(2027, 11, 6, 12, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='01:30', repeat={'type': 'daily'})
+    zone('America/New_York')
+    second_110 = datetime.datetime(2027, 11, 7, 6, 10, tzinfo=datetime.timezone.utc).timestamp()
+    clock.t = second_110                                # the second 1:10 in New York
+    assert a.follow_timezone(clock()) is True
+    assert a.get(rep['id'])['at'] == second_110 + 20 * 60   # the second 1:30, still ahead
+
+
+def test_a_change_in_the_first_of_the_repeated_hours_takes_the_second_one(tmp_path, zone):
+    zone('America/Denver')
+    clock = Clock(2027, 11, 6, 12, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='01:30', repeat={'type': 'daily'})
+    zone('America/New_York')
+    clock.t = datetime.datetime(2027, 11, 7, 5, 45, tzinfo=datetime.timezone.utc).timestamp()   # the first 1:45
+    assert a.follow_timezone(clock()) is True
+    assert a.get(rep['id'])['at'] == datetime.datetime(2027, 11, 7, 6, 30, tzinfo=datetime.timezone.utc).timestamp()
+
+
+def test_a_restart_in_the_repeated_hour_does_not_ring_it_twice(tmp_path, zone):
+    zone('America/New_York')
+    clock = Clock(2027, 11, 6, 12, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='01:30', repeat={'type': 'daily'})
+    clock.t = datetime.datetime(2027, 11, 7, 5, 30, tzinfo=datetime.timezone.utc).timestamp()   # the first 1:30
+    ring, _ = a.take_due(clock())
+    a.finish(ring, clock(), answered=True)              # stopped: on to tomorrow's
+    tomorrow = a.get(rep['id'])['at']
+    assert at(tomorrow) == datetime.datetime(2027, 11, 8, 1, 30)
+    clock.t = datetime.datetime(2027, 11, 7, 6, 10, tzinfo=datetime.timezone.utc).timestamp()   # the second 1:10
+    b = alarms.Alarms(tmp_path, clock)                  # restarted
+    assert b.follow_timezone(clock()) is False and b.get(rep['id'])['at'] == tomorrow
+
+
+def test_a_change_onto_a_day_summer_time_skips_takes_the_hour_after(tmp_path, zone):
+    zone('America/Puerto_Rico')                         # no summer time
+    clock = Clock(2027, 3, 13, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='02:30', repeat={'type': 'daily'})
+    zone('America/New_York')                            # where 2:30 on 3/14 doesn't exist
+    assert a.follow_timezone(clock()) is True
+    assert at(a.get(rep['id'])['at']) == datetime.datetime(2027, 3, 14, 3, 30)   # not 1:30
+
+
+def test_a_change_across_the_date_line_keeps_the_weekday(tmp_path, zone):
+    zone('Pacific/Honolulu')
+    clock = Clock(2026, 11, 8, 12, 0)                   # Sunday noon in Honolulu
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='07:30', repeat={'type': 'weekly', 'days': [1]})   # Mondays
+    zone('Pacific/Kiritimati')                          # a day ahead: Monday 7:30 there is Tuesday's
+    assert a.follow_timezone(clock()) is True
+    t = at(a.get(rep['id'])['at'])
+    assert (t.isoweekday(), t.hour, t.minute) == (1, 7, 30)
+
+
+def test_the_nearer_occurrence_wins_across_the_date_line(tmp_path, zone):
+    zone('Pacific/Honolulu')
+    clock = Clock(2026, 11, 4, 12, 0)                   # Wednesday noon in Honolulu
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='07:30', repeat={'type': 'weekly', 'days': [5, 6]})   # Fri, Sat
+    zone('Pacific/Kiritimati')                          # Thursday noon there
+    assert a.follow_timezone(clock()) is True
+    t = at(a.get(rep['id'])['at'])
+    assert (t.isoweekday(), t.hour) == (5, 7)           # Friday's, not Saturday's
+
+
+def test_a_failed_save_is_tried_again(tmp_path, zone, monkeypatch):
+    zone('Asia/Tokyo')
+    clock = Clock(2026, 11, 3, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    a.create('alarm', time='07:30', repeat={'type': 'daily'})
+    zone('Asia/Hong_Kong')
+    real = a.save
+    monkeypatch.setattr(a, 'save', lambda: (_ for _ in ()).throw(OSError('disk')))
+    with pytest.raises(OSError):
+        a.follow_timezone(clock())
+    monkeypatch.setattr(a, 'save', real)
+    assert a.follow_timezone(clock()) is True            # saved now
+    assert a.follow_timezone(clock()) is False
+
+
 def test_power_cut_while_writing_keeps_the_old_file(tmp_path):
     clock = Clock(2026, 11, 3, 22, 0)
     a = alarms.Alarms(tmp_path, clock)
