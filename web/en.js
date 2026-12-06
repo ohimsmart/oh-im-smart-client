@@ -197,6 +197,7 @@ window.UI_EN = {
   "更新时语音助手会停一会儿（约 {n} 分钟）": "The voice assistant stops during the update (about {n} min)",
   "更新服务器上的版本信息不对，已忽略": "The version information on the update server is wrong and was ignored",
   "更新服务器上的版本已经变成 {version}，请重新点更新": "The update server now has version {version}; tap Update again",
+  "更新服务器上的版本没有发布者的签名，已忽略": "The update server’s release isn’t signed by its publisher, so it was ignored",
   "更新服务器上的系统层版本变了，请重新点更新": "The system layer version on the update server changed; tap Update again",
   "更新服务器返回的内容太大": "The update server sent back too much data",
   "月之暗面": "Moonshot AI",
