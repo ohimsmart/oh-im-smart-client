@@ -8,6 +8,7 @@ import datetime
 import json
 import os
 import types
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
@@ -304,15 +305,16 @@ def test_the_nearer_occurrence_wins_across_the_date_line(tmp_path, zone):
     assert (t.isoweekday(), t.hour) == (5, 7)           # Friday's, not Saturday's
 
 
-def test_a_change_seen_on_the_new_time_rings_it(tmp_path, zone):
+def test_a_time_that_came_before_the_change_is_the_next_one(tmp_path, zone):
     zone('Asia/Hong_Kong')
     clock = Clock(2026, 11, 3, 22, 0)
     a = alarms.Alarms(tmp_path, clock)
     rep = a.create('alarm', time='07:30', repeat={'type': 'daily'})
     zone('Asia/Tokyo')
-    clock.t = ts(2026, 11, 4, 7, 30) + alarms.LATE      # 7:30 in Tokyo came a minute ago: an hour before Hong Kong's
+    clock.t = ts(2026, 11, 4, 7, 30) + 30               # 7:30 in Tokyo came before the change was seen
     assert a.follow_timezone(clock()) is True
-    assert [i['id'] for i in a.take_due(clock())[0]] == [rep['id']]
+    assert a.take_due(clock())[0] == []
+    assert at(a.get(rep['id'])['at']) == datetime.datetime(2026, 11, 5, 7, 30)
 
 
 def test_one_set_just_after_its_time_is_not_rung_by_a_restart(tmp_path, zone):
@@ -336,6 +338,261 @@ def test_a_change_seen_in_the_first_repeated_hour_takes_the_second(tmp_path, zon
     assert a.follow_timezone(clock()) is True
     assert a.get(rep['id'])['at'] == datetime.datetime(2027, 11, 7, 6, 30, tzinfo=datetime.timezone.utc).timestamp()
     assert a.take_due(clock())[0] == []
+
+
+def test_a_restart_in_the_same_zone_leaves_entries_as_planned(tmp_path, zone):
+    zone('America/New_York')
+    clock = Clock(2027, 3, 14, 3, 10)                   # the day 2:30 is skipped, after it
+    a = alarms.Alarms(tmp_path, clock)
+    a.create('alarm', time='02:30', repeat={'type': 'daily'})
+    a.create('alarm', time='01:30', repeat={'type': 'daily'})
+    planned = {i['id']: i['at'] for i in a.items}
+    for t in (ts(2027, 3, 14, 3, 35), ts(2027, 3, 14, 3, 20), ts(2027, 3, 14, 1, 0)):   # later; the clock set back
+        clock.t = t
+        b = alarms.Alarms(tmp_path, clock)
+        assert b.follow_timezone(clock()) is False
+        assert {i['id']: i['at'] for i in b.items} == planned
+
+
+def test_a_file_from_before_has_its_entries_planned_in_the_zone_at_start(tmp_path, zone):
+    zone('Asia/Hong_Kong')
+    clock = Clock(2026, 11, 3, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='07:30', repeat={'type': 'daily'})
+    data = json.loads((tmp_path / 'alarms.json').read_text())
+    del data['zone']                                    # as 1.0.0 saved it
+    (tmp_path / 'alarms.json').write_text(json.dumps(data))
+    b = alarms.Alarms(tmp_path, clock)
+    assert b.follow_timezone(clock()) is False and b.get(rep['id'])['at'] == rep['at']
+    zone('Asia/Tokyo')
+    assert b.follow_timezone(clock()) is True
+    assert json.loads((tmp_path / 'alarms.json').read_text())['zone'].startswith("TZ='Asia/Tokyo' ")
+
+
+def test_a_file_from_before_gets_the_zone_at_start_saved(tmp_path, zone):
+    zone('Asia/Hong_Kong')
+    clock = Clock(2026, 11, 3, 22, 0)
+    rep = alarms.Alarms(tmp_path, clock).create('alarm', time='07:30', repeat={'type': 'daily'})
+    data = json.loads((tmp_path / 'alarms.json').read_text())
+    del data['zone']
+    (tmp_path / 'alarms.json').write_text(json.dumps(data))
+    alarms.Alarms(tmp_path, clock).follow_timezone(clock())   # started in Hong Kong, stopped before any change
+    assert json.loads((tmp_path / 'alarms.json').read_text())['zone'].startswith("TZ='Asia/Hong_Kong' ")
+    zone('Asia/Tokyo')
+    b = alarms.Alarms(tmp_path, clock)                  # started again in Tokyo
+    assert b.follow_timezone(clock()) is True
+    assert at(b.get(rep['id'])['at']) == datetime.datetime(2026, 11, 4, 7, 30)
+
+
+def test_new_rules_for_the_same_zone_are_a_change(tmp_path, monkeypatch):
+    rules = tmp_path / 'zone'
+    rules.write_bytes(open('/usr/share/zoneinfo/Asia/Tokyo', 'rb').read())
+    monkeypatch.delenv('TZ', raising=False)             # (libc not told: only the name is looked at)
+    monkeypatch.setattr(alarms, 'LOCALTIME', str(rules))
+    before = alarms.zone_name()
+    rules.write_bytes(open('/usr/share/zoneinfo/Asia/Hong_Kong', 'rb').read())   # tzdata rewrote it in place
+    assert alarms.zone_name() != before                 # follow_timezone plans again (tzset rereads the file)
+
+
+def test_a_change_after_it_rang_in_the_first_repeated_hour_does_not_ring_it_again(tmp_path, zone):
+    zone('America/New_York')
+    clock = Clock(2027, 11, 6, 12, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='01:30', repeat={'type': 'daily'})
+    clock.t = datetime.datetime(2027, 11, 7, 5, 30, tzinfo=datetime.timezone.utc).timestamp()   # the first 1:30
+    a.finish(a.take_due(clock())[0], clock(), answered=True)
+    clock.t += 15 * 60
+    zone('America/Toronto')                             # the same repeated hour
+    a.follow_timezone(clock())
+    assert at(a.get(rep['id'])['at']) == datetime.datetime(2027, 11, 8, 1, 30)
+
+
+def test_a_failed_save_of_the_zone_alone_moves_nothing(tmp_path, zone, monkeypatch):
+    zone('Asia/Tokyo')
+    clock = Clock(2026, 11, 3, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    a.create('timer', minutes=20)
+    zone('Asia/Hong_Kong')
+    real = a.save
+    monkeypatch.setattr(a, 'save', lambda: (_ for _ in ()).throw(OSError('disk')))
+    with pytest.raises(OSError):
+        a.follow_timezone(clock())
+    monkeypatch.setattr(a, 'save', real)
+    assert a.follow_timezone(clock()) is False
+    assert json.loads((tmp_path / 'alarms.json').read_text())['zone'].startswith("TZ='Asia/Hong_Kong' ")
+
+
+def test_an_entry_broken_on_disk_does_not_stop_the_others(tmp_path, zone):
+    zone('Asia/Tokyo')
+    clock = Clock(2026, 11, 3, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    bad = a.create('alarm', time='08:00', repeat={'type': 'daily'})
+    good = a.create('alarm', time='07:30', repeat={'type': 'daily'})
+    data = json.loads((tmp_path / 'alarms.json').read_text())
+    next(i for i in data['items'] if i['id'] == bad['id'])['at'] = 'soon'
+    (tmp_path / 'alarms.json').write_text(json.dumps(data))
+    zone('Asia/Hong_Kong')
+    b = alarms.Alarms(tmp_path, clock)
+    assert b.get(bad['id']) is None
+    assert b.follow_timezone(clock()) is True
+    moved = b.get(good['id'])
+    assert at(moved['at']) == datetime.datetime(2026, 11, 4, 7, 30)
+    assert b.take_due(moved['at'])[0] == [moved]
+
+
+@pytest.mark.parametrize('field,value', [('at', 'soon'), ('at', True), ('at', float('inf')), ('at', 10**400), ('at', 1e20), ('at', -1), ('snooze', '5'), ('snooze', [1]), ('snooze', True), ('snooze', 1e20)])
+def test_an_entry_with_a_time_that_is_not_a_number_is_not_loaded(tmp_path, zone, field, value):
+    zone('Asia/Tokyo')
+    clock = Clock(2026, 11, 3, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    item = a.create('alarm', time='08:00', repeat={'type': 'daily'})
+    data = json.loads((tmp_path / 'alarms.json').read_text())
+    data['items'][0][field] = value
+    (tmp_path / 'alarms.json').write_text(json.dumps(data))
+    assert alarms.Alarms(tmp_path, clock).get(item['id']) is None
+
+
+def test_an_alarm_set_before_the_first_tick_in_another_zone_is_planned_again(tmp_path, zone):
+    zone('Asia/Tokyo')
+    clock = Clock(2026, 11, 3, 22, 0)
+    alarms.Alarms(tmp_path, clock).create('timer', minutes=20)   # a Tokyo store
+    zone('Asia/Hong_Kong')
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='07:30', repeat={'type': 'daily'})   # before any tick
+    zone('Asia/Tokyo')
+    b = alarms.Alarms(tmp_path, clock)
+    b.follow_timezone(clock())
+    assert at(b.get(rep['id'])['at']) == datetime.datetime(2026, 11, 4, 7, 30)
+
+
+def test_a_failed_move_of_one_entry_does_not_stop_the_others(tmp_path, zone, monkeypatch):
+    zone('Asia/Tokyo')
+    clock = Clock(2026, 11, 3, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    bad = a.create('alarm', time='08:00', repeat={'type': 'daily'})
+    good = a.create('alarm', time='07:30', repeat={'type': 'daily'})
+    real = alarms._next_after
+    monkeypatch.setattr(alarms, '_next_after', lambda item, now: int('bad') if item is bad else real(item, now))
+    zone('Asia/Hong_Kong')
+    assert a.follow_timezone(clock()) is True
+    assert at(good['at']) == datetime.datetime(2026, 11, 4, 7, 30)
+
+
+def test_switching_back_to_a_tz_reads_its_rules_again(tmp_path, monkeypatch):
+    zdir = tmp_path / 'zi'
+    zdir.mkdir()
+    (zdir / 'A').write_bytes(open('/usr/share/zoneinfo/Asia/Tokyo', 'rb').read())
+    (zdir / 'B').write_bytes(open('/usr/share/zoneinfo/Asia/Hong_Kong', 'rb').read())
+    monkeypatch.setenv('TZDIR', str(zdir))
+    monkeypatch.setenv('TZ', 'A')
+    first = alarms.zone_name()
+    monkeypatch.setenv('TZ', 'B')
+    alarms.zone_name()
+    (zdir / 'A').write_bytes(open('/usr/share/zoneinfo/Asia/Seoul', 'rb').read())   # A's rules updated
+    monkeypatch.setenv('TZ', 'A')
+    assert alarms.zone_name() != first
+
+
+def test_an_open_store_records_the_zone_libc_plans_in(tmp_path, zone, monkeypatch):
+    zone('Asia/Tokyo')
+    clock = Clock(2026, 11, 3, 22, 0)
+    alarms.Alarms(tmp_path, clock).create('timer', minutes=20)   # a Tokyo store, saved
+    assert (tmp_path / 'alarms.json').exists()
+    zone('Asia/Hong_Kong')
+    monkeypatch.setenv('TZ', 'Asia/Tokyo')              # changed back, libc not told yet
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='07:30', repeat={'type': 'daily'})
+    assert a.follow_timezone(clock()) is False
+    assert datetime.datetime.fromtimestamp(rep['at'], ZoneInfo('Asia/Tokyo')).hour == 7
+
+
+def test_a_tz_set_again_after_the_system_zone_reads_its_rules_again(tmp_path, monkeypatch):
+    zdir = tmp_path / 'zi'
+    zdir.mkdir()
+    (zdir / 'A').write_bytes(open('/usr/share/zoneinfo/Asia/Tokyo', 'rb').read())
+    monkeypatch.setenv('TZDIR', str(zdir))
+    monkeypatch.setenv('TZ', 'A')
+    first = alarms.zone_name()
+    monkeypatch.delenv('TZ')
+    alarms.zone_name()
+    (zdir / 'A').write_bytes(open('/usr/share/zoneinfo/Asia/Seoul', 'rb').read())
+    monkeypatch.setenv('TZ', 'A')
+    assert alarms.zone_name() != first
+
+
+def test_an_alarm_set_after_tz_changed_back_is_planned_in_it(tmp_path, zone, monkeypatch):
+    zone('Asia/Tokyo')
+    clock = Clock(2026, 11, 3, 22, 0)
+    alarms.Alarms(tmp_path, clock).create('timer', minutes=20)   # a Tokyo store
+    zone('Asia/Hong_Kong')
+    a = alarms.Alarms(tmp_path, clock)                  # libc in Hong Kong
+    monkeypatch.setenv('TZ', 'Asia/Tokyo')              # changed back, libc not told
+    rep = a.create('alarm', time='07:30', repeat={'type': 'daily'})
+    assert datetime.datetime.fromtimestamp(rep['at'], ZoneInfo('Asia/Tokyo')).hour == 7
+
+
+def test_a_new_store_records_the_zone_libc_plans_in(tmp_path, zone, monkeypatch):
+    zone('Asia/Hong_Kong')
+    monkeypatch.setenv('TZ', 'Asia/Tokyo')              # changed, libc not told yet
+    clock = Clock(2026, 11, 3, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='07:30', repeat={'type': 'daily'})
+    assert a.follow_timezone(clock()) is False
+    assert datetime.datetime.fromtimestamp(rep['at'], ZoneInfo('Asia/Tokyo')).hour == 7
+
+
+def test_an_unchanged_zone_file_is_not_read_again(tmp_path, monkeypatch):
+    rules = tmp_path / 'zone'
+    rules.write_bytes(open('/usr/share/zoneinfo/Asia/Tokyo', 'rb').read())
+    monkeypatch.delenv('TZ', raising=False)
+    monkeypatch.setattr(alarms, 'LOCALTIME', str(rules))
+    first = alarms.zone_name()
+    monkeypatch.setattr(alarms.hashlib, 'sha256', lambda *a: 1 / 0)
+    assert alarms.zone_name() == first
+
+
+def test_the_running_process_rereads_the_zone(tmp_path, monkeypatch, zone):
+    zone('Asia/Hong_Kong')
+    clock = Clock(2026, 11, 3, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='07:30', repeat={'type': 'daily'})
+    monkeypatch.setenv('TZ', 'Asia/Tokyo')              # not told to libc: follow_timezone does that
+    assert a.follow_timezone(clock()) is True
+    assert at(a.get(rep['id'])['at']) == datetime.datetime(2026, 11, 4, 7, 30)
+
+
+def test_a_time_set_on_a_day_summer_time_skips_it_keeps_its_time(tmp_path, zone):
+    zone('America/New_York')
+    clock = Clock(2027, 3, 13, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='02:30', repeat={'type': 'daily'})   # 2:30 on 3/14 is 3:30 here
+    assert rep['time'] == '02:30'
+    zone('America/Puerto_Rico')                         # where 2:30 exists
+    assert a.follow_timezone(clock()) is True
+    assert at(a.get(rep['id'])['at']) == datetime.datetime(2027, 3, 14, 2, 30)
+
+
+def test_the_same_moment_in_both_zones_still_takes_the_nearer_time(tmp_path, zone):
+    zone('America/Puerto_Rico')
+    clock = Clock(2027, 3, 13, 7, 40)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='07:30', repeat={'type': 'daily'})   # tomorrow's: also 7:30 in New York
+    zone('America/New_York')                            # 6:40 there: today's 7:30 is still ahead
+    assert a.follow_timezone(clock()) is True
+    assert at(a.get(rep['id'])['at']) == datetime.datetime(2027, 3, 13, 7, 30)
+
+
+def test_a_change_west_after_it_rang_rings_the_next_morning_there(tmp_path, zone):
+    zone('Asia/Hong_Kong')
+    clock = Clock(2026, 11, 3, 22, 0)
+    a = alarms.Alarms(tmp_path, clock)
+    rep = a.create('alarm', time='07:30', repeat={'type': 'daily'})
+    clock.t = rep['at']
+    a.finish(a.take_due(clock())[0], clock(), answered=True)   # rang in Hong Kong: on to tomorrow's
+    clock.t += 1800
+    zone('Europe/London')                               # 0:00 there: 7:30 is still to come today
+    assert a.follow_timezone(clock()) is True
+    assert at(a.get(rep['id'])['at']) == datetime.datetime(2026, 11, 4, 7, 30)
 
 
 def test_a_failed_save_is_tried_again(tmp_path, zone, monkeypatch):

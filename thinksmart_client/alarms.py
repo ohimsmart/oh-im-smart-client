@@ -20,11 +20,13 @@ device is often unplugged without shutting down, and a file written in place has
 """
 import calendar
 import datetime
+import hashlib
 import json
 import logging
 import os
 import pathlib
 import re
+import stat
 import time
 
 import numpy as np
@@ -35,6 +37,7 @@ from .audio import OUT_RATE
 log = logging.getLogger(__name__)
 
 DIR = pathlib.Path.home() / '.local' / 'share' / 'thinksmart-client' / 'alarms'
+LOCALTIME = '/etc/localtime'
 TIMESYNC = pathlib.Path('/run/systemd/timesync/synchronized')   # systemd-timesyncd, removed at every boot
 
 KINDS = {'timer': '倒计时', 'alarm': '闹钟', 'reminder': '提醒'}
@@ -215,34 +218,56 @@ def describe_in(at, now):
     return ''.join(parts) + '后'
 
 
-def _times(item, now, count=3):
-    """The entry's next `count` moments from now in the zone in use (or under LATE ago), nearest first: each of its wall
-    times as it really happens; in the hour a summer-time end repeats, the second one unless it rang in
-    the first; one summer time skips falls an hour later, as next_time's .timestamp() puts it."""
-    wall, found = datetime.datetime.fromtimestamp(now) - datetime.timedelta(hours=3), []
-    done = max(item.get('created') or 0, item.get('rang') or 0)   # a time before this isn't one still to ring
-    while len(found) < count:   # (from 3 hours back: the second of a repeated hour is behind now's wall time)
+_DIGESTS = {}   # path -> (its stat, its digest): each alarm tick asks, the file is read only when it changed
+
+
+def _digest(path):
+    try:
+        st = os.stat(path)
+        key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if _DIGESTS.get(path, (None,))[0] == key:
+            return _DIGESTS[path][1]
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1 << 20:
+            return '-'   # (zone files are a few KB)
+        with open(path, 'rb') as f:
+            digest = hashlib.sha256(f.read()).hexdigest()[:16]
+        _DIGESTS[path] = (key, digest)
+        return digest
+    except OSError:
+        return '-'   # (a rule string such as EST5EDT,M3.2.0,M11.1.0 is its own rules)
+
+
+_TZ_RULES = {}   # the TZ value in use -> digest of the file it named then: libc rereads only a TZ that changed
+
+
+def zone_name():
+    """Which zone this process is in, and its rules: the zone file /etc/localtime leads to (timedatectl
+    and the gateway's admin page relink it) with a digest of it (a tzdata update rewrites a zone in place,
+    and tzset() rereads a changed file); or TZ, when set, with the rules it named when first seen."""
+    tz = os.environ.get('TZ')
+    if tz is None:
+        _TZ_RULES.clear()   # (a TZ set again later is read again, as libc does)
+        return f'{os.path.realpath(LOCALTIME)} {_digest(LOCALTIME)}'
+    if tz not in _TZ_RULES:   # (one entry: switching back to an earlier TZ rereads its file, as libc does)
+        _TZ_RULES.clear()
+        _TZ_RULES[tz] = _digest(os.path.join(os.environ.get('TZDIR') or '/usr/share/zoneinfo', tz.lstrip(':')))
+    return f'TZ={tz!r} {_TZ_RULES[tz]}'
+
+
+def _next_after(item, now):
+    """A repeating entry's first moment after now in the zone in use: the second of an hour a summer-time
+    end repeats while it is still ahead; one summer time skips an hour later, as next_time's .timestamp()
+    puts it."""
+    wall = datetime.datetime.fromtimestamp(now - 3 * 3600)   # (back: the second of a repeated hour is behind now's wall time)
+    for _ in range(4):
         wall = next_time(item['repeat'], item['time'], wall)
-        real = [t for t in sorted({wall.timestamp(), wall.replace(fold=1).timestamp()})
-                if datetime.datetime.fromtimestamp(t) == wall] or [wall.timestamp()]
-        if real[0] <= now and (item.get('rang') or 0) >= real[0]:
-            continue   # this day's rang already
-        found += ([t for t in real if t > now][:1]   # (the second of a repeated hour while it's ahead)
-                  or [t for t in real if now - LATE <= t > done][-1:])   # just now: take_due rings it
-    return found[:count]
-
-
-def _zone_signal():
-    """What changes when the zone does: the zone file /etc/localtime leads to and when it, or the link,
-    was written (a tzdata update rewrites a zone in place), TZ, and what tzset() made of it all."""
-    stamps = []
-    for path in ('/etc/localtime', os.path.realpath('/etc/localtime')):
-        try:
-            stamps.append(os.lstat(path).st_mtime_ns)
-        except OSError:
-            stamps.append(None)
-    return (os.path.realpath('/etc/localtime'), stamps, os.environ.get('TZ'),
-            time.tzname, time.timezone, time.altzone, time.daylight)
+        t0, t1 = wall.timestamp(), wall.replace(fold=1).timestamp()
+        if t0 <= now and (item.get('rang') or 0) >= t0:
+            continue   # this day's rang already (in the first of a repeated hour)
+        for t in ((t0, t1) if datetime.datetime.fromtimestamp(t1) == wall else (t0,)):
+            if t > now:
+                return t
+    raise ValueError('算不出下一次的时间')
 
 
 def due(item):
@@ -257,21 +282,26 @@ class Alarms:
         self.dir = pathlib.Path(directory or DIR)
         self.path = self.dir / 'alarms.json'
         self.clock = clock
-        self._unsaved = False   # follow_timezone() moved entries it couldn't save yet
-        self._zone_seen = None  # what follow_timezone() last saw of the zone (None: not yet: look once)
+        self._unsaved = False   # follow_timezone() has a zone (and maybe moved entries) not saved yet
+        self._moved = False
+        self.zone = None        # the zone the entries are planned in (saved with them)
         self.items = []
         self.missed = []
         self.next_id = 1
         self.load()
 
     def load(self):
+        time.tzset()   # libc plans in the zone zone_name() names from here on
         try:
             data = json.loads(self.path.read_text())
-            self.items = [i for i in data.get('items') or [] if isinstance(i, dict) and i.get('kind') in KINDS]
+            self.items = [i for i in data.get('items') or [] if isinstance(i, dict) and i.get('kind') in KINDS
+                          and all(i.get(k) is None or type(i.get(k)) in (int, float) and 0 < i.get(k) < 1e11
+                                  for k in ('at', 'snooze'))]   # (1e11: year 5138, inside what datetime shows)
             self.missed = list(data.get('missed') or [])
             self.next_id = int(data.get('next_id') or 1)
+            self.zone = data.get('zone') if isinstance(data.get('zone'), str) else None
         except FileNotFoundError:
-            pass
+            self.zone = zone_name()   # a new store: planned in the zone in use
         except (ValueError, TypeError, AttributeError, UnicodeDecodeError):
             # can't happen with write_atomic, unless the storage itself broke: keep it for a look
             log.error('%s is unreadable, starting with no alarms (kept as .bad)', self.path)
@@ -280,9 +310,10 @@ class Alarms:
             except OSError:
                 pass
         self.next_id = max([self.next_id] + [int(i.get('id', 0)) + 1 for i in self.items])
+        # none saved (from 1.0.0, or unreadable): follow_timezone plans the repeating entries in the zone in use
 
     def save(self):
-        data = {'version': 1, 'next_id': self.next_id, 'items': self.items, 'missed': self.missed}
+        data = {'version': 1, 'next_id': self.next_id, 'items': self.items, 'missed': self.missed, 'zone': self.zone}
         write_atomic(self.path, json.dumps(data, ensure_ascii=False, indent=1).encode())
 
     def clip_path(self, item):
@@ -302,13 +333,16 @@ class Alarms:
             raise ValueError(f'最多同时 {MAX_ITEMS} 条，先删掉一些')
         now = self.clock()
         repeat = normalize_repeat(repeat)
+        time.tzset()   # plan in the zone zone_name() names now (compared with the saved one below)
         at = plan(now, repeat=repeat, **when)
         item = {'id': self.next_id, 'kind': kind, 'label': str(label or '').strip()[:60],
                 'say': str(say or '').strip()[:200], 'repeat': repeat,
-                'time': datetime.datetime.fromtimestamp(at).strftime('%H:%M') if repeat else None,
+                'time': '%02d:%02d' % parse_time(when['time']) if repeat else None,   # (as asked: on a day summer time skips 2:30, at is 3:30)
                 'at': at, 'snooze': None, 'rang': None, 'created': now, 'clip': None}
         self.next_id += 1
         self.items.append(item)
+        if self.zone != zone_name():
+            self.zone = None   # planned in another zone than the saved one: the next tick plans all again
         self.save()
         log.info('alarm %d set: %s %s at %s %s', item['id'], kind, item['label'],
                  datetime.datetime.fromtimestamp(at), describe_repeat(repeat))
@@ -344,34 +378,39 @@ class Alarms:
         return True
 
     def follow_timezone(self, now):
-        """Keep repeating entries on their wall time in the zone this process uses now. A running process
-        keeps the zone it started with until tzset(); the gateway's admin page and timedatectl change it.
-        When the zone looks changed (and once at start: it may have changed while the client was off), an
-        entry still ahead whose time is no longer its nearest one moves to it. A moment once planned stays otherwise: one-off
-        entries ("in 20 minutes", or a time already said aloud), and one already due, which rings or is
-        noted missed as planned. Call it with a clock that is right, before take_due. True when any moved."""
-        signal = _zone_signal()   # before tzset: a zone written in between shows up next tick
-        time.tzset()
-        if signal == self._zone_seen and not self._unsaved:
-            return False   # nothing changed: what next_time planned stands (summer-time days included)
-        self._zone_seen = signal
-        moved = self._unsaved
+        """Keep repeating entries on their wall time when the device's zone changes (the gateway's admin
+        page, timedatectl, or while the client was off: the zone they were planned in is saved with them).
+        A running process keeps the zone it started with until tzset(). A repeating entry still ahead moves
+        to its first time after now in the new zone; a moment once planned stays otherwise: one-off entries
+        ("in 20 minutes", or a time already said aloud), and one already due, which rings or is noted missed
+        as planned. In an unchanged zone nothing is worked out again. Call it each tick with a clock that is
+        right, before take_due. True when any moved."""
+        zone = zone_name()   # before tzset(): a change in between is seen next tick, never marked as planned
+        time.tzset()   # libc rereads /etc/localtime when it changed, and a TZ that changed (cheap when neither did)
+        if zone != self.zone:
+            self.zone, self._unsaved = zone, True
+            self._moved = self._replan(now) or self._moved
+        if not self._unsaved:
+            return False
+        self.save()   # OSError: tried again next tick (planned once: the zone in memory is the new one)
+        self._unsaved = False
+        moved, self._moved = self._moved, False
+        log.info('time zone %s (%s): repeating entries on their time in it', zone, time.tzname[0])
+        return moved
+
+    def _replan(self, now):
+        moved = False
         for item in self.items:
             at = item.get('at')
             try:
                 if not item.get('repeat') or at is None or at <= now:
                     continue
-                times = _times(item, now)
-            except (KeyError, TypeError, ValueError) as e:   # a broken entry stays as it was
+                t = _next_after(item, now)
+            except (KeyError, TypeError, ValueError, OverflowError, OSError) as e:   # a broken entry stays
                 log.warning('alarm %s: no next time in this zone (%s)', item.get('id'), e)
                 continue
-            if times[0] != at:
-                item['at'], moved = times[0], True
-        if moved:
-            self._unsaved = True   # until it is on disk: tried again next tick
-            self.save()
-            self._unsaved = False
-            log.info('time zone %s: repeating entries on their time in it', time.tzname[0])
+            if t != at:
+                item['at'], moved = t, True
         return moved
 
     def take_due(self, now, ringing=(), msgs=None):
